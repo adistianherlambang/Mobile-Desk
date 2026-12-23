@@ -1,0 +1,11 @@
+name = "mobile-desk-signaling"
+main = "src/index.ts"
+compatibility_date = "2025-10-01"
+
+[[durable_objects.bindings]]
+name = "SIGNALING_HUB"
+class_name = "SignalingHub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SignalingHub"]
