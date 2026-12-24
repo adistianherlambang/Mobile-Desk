@@ -36,7 +36,8 @@ class ScreenVideoCapturer(
         this.width = align16(width)
         this.height = align16(height)
         val targetFps = framerate.coerceIn(10, 60)
-        minFrameIntervalNs = 1_000_000_000L / targetFps
+        // Use 82% interval so slight vsync jitter does not skip every second frame down to 20 fps.
+        minFrameIntervalNs = ((1_000_000_000L / targetFps) * 82L) / 100L
         lastFrameNs = 0L
 
         val helper = surfaceTextureHelper ?: return
@@ -76,7 +77,7 @@ class ScreenVideoCapturer(
     override fun changeCaptureFormat(width: Int, height: Int, framerate: Int) {
         val w = align16(width)
         val h = align16(height)
-        minFrameIntervalNs = 1_000_000_000L / framerate.coerceIn(10, 60)
+        minFrameIntervalNs = ((1_000_000_000L / framerate.coerceIn(10, 60)) * 82L) / 100L
         if (w == this.width && h == this.height) return
         this.width = w
         this.height = h

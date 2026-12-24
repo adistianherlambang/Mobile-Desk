@@ -54,6 +54,7 @@ class WebRtcEngine(
     private var audioSender: SystemAudioSender? = null
     private var remoteSink: VideoSink? = null
     private var currentQuality = QualityPreset.BALANCED
+    private var isHostRole = false
     private var statsActive = false
 
     private val statsRunnable = object : Runnable {
@@ -93,6 +94,7 @@ class WebRtcEngine(
 
     fun createPeerConnection(iceServers: List<PeerConnection.IceServer>, isHost: Boolean) {
         closeSession()
+        isHostRole = isHost
         val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
@@ -104,6 +106,7 @@ class WebRtcEngine(
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
                 if (state == null) return
                 mainHandler.post {
+                    Log.i("MobileDeskStats", "role=${if (isHostRole) "HOST" else "CTRL"} ice=$state")
                     if (state == PeerConnection.IceConnectionState.CONNECTED ||
                         state == PeerConnection.IceConnectionState.COMPLETED
                     ) {
@@ -208,7 +211,7 @@ class WebRtcEngine(
         track.setEnabled(true)
         videoTrack = track
         val sender = pc.addTrack(track, listOf("mobiledesk"))
-        preferHardwareH264(pc)
+        preferLowLatencyVp8(pc)
         applyVideoEncodingParams(sender.parameters, quality)?.let {
             sender.parameters = it
         }
@@ -232,7 +235,7 @@ class WebRtcEngine(
         val desc = SessionDescription(SessionDescription.Type.OFFER, sdp)
         pc.setRemoteDescription(
             SimpleSdpObserver(onSetOk = {
-                preferHardwareH264(pc)
+                preferLowLatencyVp8(pc)
                 createAnswer()
             }),
             desc,
@@ -401,7 +404,8 @@ class WebRtcEngine(
                 }
             }
             if (activeCodec.isNotEmpty() || fps.isNotEmpty() || frameSize.isNotEmpty()) {
-                Log.i("MobileDeskStats", "codec=$activeCodec size=$frameSize fps=$fps dropped=$dropped qLimit=$qLimit")
+                val role = if (isHostRole) "HOST" else "CTRL"
+                Log.i("MobileDeskStats", "$role codec=$activeCodec size=$frameSize fps=$fps dropped=$dropped qLimit=$qLimit")
             }
             if (activePairLocalId.isEmpty()) return@getStats
             val localStat = report.statsMap[activePairLocalId]
@@ -411,17 +415,17 @@ class WebRtcEngine(
         }
     }
 
-    // Put H.264 before VP8/VP9/AV1 so Android uses low-latency hardware video encoding instead of software libvpx/libaom.
-    private fun preferHardwareH264(pc: PeerConnection) {
+    // VP8 has no B-frame reorder buffer, avoiding Exynos H.264 decoder's 15-frame output delay.
+    private fun preferLowLatencyVp8(pc: PeerConnection) {
         val caps = factory.getRtpSenderCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO)
         val codecs = caps?.codecs ?: return
-        val h264 = codecs.filter { it.mimeType.equals("video/H264", ignoreCase = true) }
         val vp8 = codecs.filter { it.mimeType.equals("video/VP8", ignoreCase = true) }
+        val h264 = codecs.filter { it.mimeType.equals("video/H264", ignoreCase = true) }
         val others = codecs.filter {
-            !it.mimeType.equals("video/H264", ignoreCase = true) &&
-                !it.mimeType.equals("video/VP8", ignoreCase = true)
+            !it.mimeType.equals("video/VP8", ignoreCase = true) &&
+                !it.mimeType.equals("video/H264", ignoreCase = true)
         }
-        val ordered = h264 + vp8 + others
+        val ordered = vp8 + h264 + others
         if (ordered.isEmpty()) return
         for (transceiver in pc.transceivers) {
             if (transceiver.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO) {
