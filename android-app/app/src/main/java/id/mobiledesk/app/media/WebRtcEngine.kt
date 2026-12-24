@@ -81,11 +81,21 @@ class WebRtcEngine(
             .createPeerConnectionFactory()
     }
 
+    private var sinkAttached = false
+
     fun attachRemoteSink(sink: VideoSink?) {
         val prev = remoteSink
-        if (prev != null) remoteVideoTrack?.removeSink(prev)
+        val track = remoteVideoTrack
+        if (prev != null && track != null && sinkAttached) {
+            track.removeSink(prev)
+            sinkAttached = false
+        }
         remoteSink = sink
-        if (sink != null) remoteVideoTrack?.addSink(sink)
+        if (sink != null && track != null) {
+            track.addSink(sink)
+            sinkAttached = true
+            Log.i("MobileDeskStats", "CTRL sink attached (from attachRemoteSink)")
+        }
     }
 
     fun setRemoteAudioMuted(muted: Boolean) {
@@ -149,8 +159,7 @@ class WebRtcEngine(
                 val track = transceiver?.receiver?.track()
                 if (track is VideoTrack) {
                     mainHandler.post {
-                        remoteVideoTrack = track
-                        remoteSink?.let(track::addSink)
+                        attachIncomingTrack(track, "onTrack")
                     }
                 }
             }
@@ -159,8 +168,7 @@ class WebRtcEngine(
                 val track = receiver?.track()
                 if (track is VideoTrack && remoteVideoTrack == null) {
                     mainHandler.post {
-                        remoteVideoTrack = track
-                        remoteSink?.let(track::addSink)
+                        attachIncomingTrack(track, "onAddTrack")
                     }
                 }
             }
@@ -275,7 +283,10 @@ class WebRtcEngine(
         }
         screenCapturer = null
 
-        remoteSink?.let { sink -> remoteVideoTrack?.removeSink(sink) }
+        remoteSink?.let { sink ->
+            if (sinkAttached) remoteVideoTrack?.removeSink(sink)
+        }
+        sinkAttached = false
         remoteVideoTrack = null
 
         videoTrack?.dispose()
@@ -301,6 +312,22 @@ class WebRtcEngine(
         closeSession()
         factory.dispose()
         eglBase.release()
+    }
+
+    private fun attachIncomingTrack(track: VideoTrack, source: String) {
+        if (remoteVideoTrack === track && sinkAttached) return
+        val prevTrack = remoteVideoTrack
+        val sink = remoteSink
+        if (prevTrack != null && sink != null && sinkAttached) {
+            prevTrack.removeSink(sink)
+            sinkAttached = false
+        }
+        remoteVideoTrack = track
+        if (sink != null) {
+            track.addSink(sink)
+            sinkAttached = true
+            Log.i("MobileDeskStats", "CTRL sink attached (from $source)")
+        }
     }
 
     private fun createOffer() {

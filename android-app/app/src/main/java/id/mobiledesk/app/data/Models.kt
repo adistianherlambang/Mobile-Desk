@@ -45,6 +45,12 @@ data class IncomingCall(
     val fromName: String,
 )
 
+data class RecentDevice(
+    val id: String,
+    val name: String,
+    val lastConnectedAt: Long,
+)
+
 data class AppUiState(
     val deviceId: String = "",
     val deviceName: String = "",
@@ -55,6 +61,7 @@ data class AppUiState(
     val signalingStatus: SignalingStatus = SignalingStatus.DISCONNECTED,
     val signalingError: String? = null,
     val accessibilityEnabled: Boolean = false,
+    val recentDevices: List<RecentDevice> = emptyList(),
     val sessionRole: SessionRole = SessionRole.NONE,
     val sessionPhase: SessionPhase = SessionPhase.IDLE,
     val peerId: String? = null,

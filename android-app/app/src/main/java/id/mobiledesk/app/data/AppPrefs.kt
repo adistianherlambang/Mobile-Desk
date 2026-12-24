@@ -2,6 +2,8 @@ package id.mobiledesk.app.data
 
 import android.content.Context
 import android.os.Build
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlin.random.Random
 
 class AppPrefs(context: Context) {
@@ -61,6 +63,57 @@ class AppPrefs(context: Context) {
         prefs.edit().putString(KEY_THEME_MODE, mode.name).apply()
     }
 
+    fun getRecentDevices(): List<RecentDevice> {
+        val raw = prefs.getString(KEY_RECENT_DEVICES, null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id")
+                    if (!DEVICE_ID_RE.matches(id)) continue
+                    add(
+                        RecentDevice(
+                            id = id,
+                            name = obj.optString("name").ifBlank { "Android" },
+                            lastConnectedAt = obj.optLong("lastConnectedAt", 0L),
+                        ),
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun saveRecentDevice(id: String, name: String): List<RecentDevice> {
+        if (!DEVICE_ID_RE.matches(id)) return getRecentDevices()
+        val cleanName = name.trim().ifBlank { "Android" }.take(32)
+        val next = (listOf(RecentDevice(id, cleanName, System.currentTimeMillis())) +
+            getRecentDevices().filterNot { it.id == id }).take(MAX_RECENT_DEVICES)
+        writeRecentDevices(next)
+        return next
+    }
+
+    fun removeRecentDevice(id: String): List<RecentDevice> {
+        val next = getRecentDevices().filterNot { it.id == id }
+        writeRecentDevices(next)
+        return next
+    }
+
+    private fun writeRecentDevices(list: List<RecentDevice>) {
+        val arr = JSONArray()
+        list.forEach { item ->
+            arr.put(
+                JSONObject()
+                    .put("id", item.id)
+                    .put("name", item.name)
+                    .put("lastConnectedAt", item.lastConnectedAt),
+            )
+        }
+        prefs.edit().putString(KEY_RECENT_DEVICES, arr.toString()).apply()
+    }
+
     companion object {
         private val DEVICE_ID_RE = Regex("^\\d{9}$")
         private const val KEY_DEVICE_ID = "device_id"
@@ -69,6 +122,8 @@ class AppPrefs(context: Context) {
         private const val KEY_QUALITY = "quality_preset"
         private const val KEY_AUDIO_ENABLED = "audio_enabled"
         private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_RECENT_DEVICES = "recent_devices"
+        private const val MAX_RECENT_DEVICES = 10
 
         // Updated immediately once wrangler deploy outputs the live workers.dev URL.
         const val DEFAULT_SERVER_URL = "https://mobile-desk-signaling.adistian59.workers.dev"

@@ -100,6 +100,7 @@ class MainActivity : ComponentActivity() {
                             state = state,
                             onCopyId = sessionManager::copyDeviceId,
                             onConnectTarget = sessionManager::callDevice,
+                            onRemoveRecent = sessionManager::removeRecentDevice,
                             onOpenSettings = { showSettings = true },
                             onOpenAccessibilitySettings = {
                                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))

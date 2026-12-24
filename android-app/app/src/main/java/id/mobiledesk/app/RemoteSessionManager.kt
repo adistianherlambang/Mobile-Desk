@@ -51,6 +51,7 @@ class RemoteSessionManager(private val context: Context) {
             audioEnabled = prefs.isAudioEnabled(),
             themeMode = prefs.getThemeMode(),
             accessibilityEnabled = isAccessibilityServiceEnabled(),
+            recentDevices = prefs.getRecentDevices(),
         ),
     )
     val uiState: StateFlow<AppUiState> = _uiState.asStateFlow()
@@ -346,6 +347,11 @@ class RemoteSessionManager(private val context: Context) {
         setNotice("ID perangkat disalin.")
     }
 
+    fun removeRecentDevice(id: String) {
+        val updated = prefs.removeRecentDevice(id)
+        _uiState.update { it.copy(recentDevices = updated) }
+    }
+
     fun updateSettings(
         deviceName: String,
         serverUrl: String,
@@ -501,7 +507,20 @@ class RemoteSessionManager(private val context: Context) {
         when (state) {
             PeerConnection.IceConnectionState.CONNECTED,
             PeerConnection.IceConnectionState.COMPLETED -> {
-                _uiState.update { it.copy(sessionPhase = SessionPhase.ACTIVE, errorNotice = null) }
+                val peerId = _uiState.value.peerId
+                val peerName = _uiState.value.peerName ?: "Android"
+                val updatedRecent = if (peerId != null) {
+                    prefs.saveRecentDevice(peerId, peerName)
+                } else {
+                    _uiState.value.recentDevices
+                }
+                _uiState.update {
+                    it.copy(
+                        sessionPhase = SessionPhase.ACTIVE,
+                        errorNotice = null,
+                        recentDevices = updatedRecent,
+                    )
+                }
                 if (_uiState.value.sessionRole == SessionRole.HOST) {
                     sendScreenInfo()
                 }
