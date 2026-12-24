@@ -42,6 +42,10 @@ class DirectScreenSender(
 
     @Volatile
     private var cachedConfig: ByteArray? = null
+
+    @Volatile
+    private var cachedKeyFrame: ByteArray? = null
+
     private var frameCounter = 0
     private val sendLock = Any()
 
@@ -55,15 +59,10 @@ class DirectScreenSender(
         val (w, h) = computeAlignedSize(screenWidth, screenHeight, quality)
         encodedWidth = w
         encodedHeight = h
+        cachedConfig = null
+        cachedKeyFrame = null
 
-        val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        val configured = tryConfigureEncoder(codec, w, h, quality, withBaselineProfile = true) ||
-            tryConfigureEncoder(codec, w, h, quality, withBaselineProfile = false)
-        if (!configured) {
-            codec.release()
-            return
-        }
-
+        val codec = createConfiguredEncoder(w, h, quality) ?: return
         val surface = codec.createInputSurface()
         codec.start()
         encoder = codec
@@ -88,9 +87,11 @@ class DirectScreenSender(
     }
 
     fun resendConfigAndKeyFrame() {
-        val cfg = cachedConfig
-        if (cfg != null) {
+        cachedConfig?.let { cfg ->
             sendFrameChunks(cfg, isConfig = true, isKeyFrame = false)
+        }
+        cachedKeyFrame?.let { idr ->
+            sendFrameChunks(idr, isConfig = false, isKeyFrame = true)
         }
         requestKeyFrame()
     }
@@ -129,42 +130,48 @@ class DirectScreenSender(
         inputSurface = null
     }
 
-    private fun tryConfigureEncoder(
-        codec: MediaCodec,
-        width: Int,
-        height: Int,
-        quality: QualityPreset,
-        withBaselineProfile: Boolean,
-    ): Boolean {
-        return try {
-            codec.reset()
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, quality.maxBitrateBps)
-                setInteger(MediaFormat.KEY_FRAME_RATE, quality.fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 80_000L)
-                setInteger(MediaFormat.KEY_PRIORITY, 0)
-                setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+    // Try progressive low-latency tiers using a fresh MediaCodec instance per attempt so strict OMX drivers never stay in an error state.
+    private fun createConfiguredEncoder(width: Int, height: Int, quality: QualityPreset): MediaCodec? {
+        for (tier in 1..3) {
+            var codec: MediaCodec? = null
+            try {
+                codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, quality.maxBitrateBps)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, quality.fps)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                    setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 80_000L)
+
+                    if (tier <= 2) {
+                        setInteger(MediaFormat.KEY_PRIORITY, 0)
+                        setInteger(MediaFormat.KEY_OPERATING_RATE, quality.fps)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                        }
+                    }
+                    if (tier == 1) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                        }
+                        setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
+                        setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel4)
+                        setInteger("vendor.qti-ext-enc-low-latency.enable", 1)
+                        setInteger("vendor.rtc-ext-enc-low-latency.enable", 1)
+                        setInteger("vendor.sec-enc-low-latency.enable", 1)
+                    }
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                }
-                if (withBaselineProfile) {
-                    setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
-                    setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel4)
-                }
-                setInteger("vendor.qti-ext-enc-low-latency.enable", 1)
-                setInteger("vendor.rtc-ext-enc-low-latency.enable", 1)
-                setInteger("vendor.sec-enc-low-latency.enable", 1)
+                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                Log.e(TAG, "HOST encoder configured tier=$tier name=${codec.name} ${width}x${height}@${quality.fps}")
+                return codec
+            } catch (t: Throwable) {
+                Log.e(TAG, "HOST encoder tier=$tier rejected: ${t.message}")
+                try {
+                    codec?.release()
+                } catch (_: Throwable) {}
             }
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            true
-        } catch (_: Throwable) {
-            false
         }
+        return null
     }
 
     private fun drainLoop(codec: MediaCodec, width: Int, height: Int) {
@@ -205,6 +212,7 @@ class DirectScreenSender(
                             cachedConfig = bytes
                             sendFrameChunks(bytes, isConfig = true, isKeyFrame = false)
                         } else {
+                            if (isKey) cachedKeyFrame = bytes
                             val dc = dataChannelProvider()
                             val buffered = dc?.bufferedAmount() ?: 0L
                             if (buffered > 260_000L) {
@@ -322,12 +330,12 @@ class DirectScreenReceiver(
     private val codecRunning = AtomicBoolean(false)
     private val framesQueued = AtomicLong(0L)
     private val framesRendered = AtomicLong(0L)
+
     @Volatile
     private var firstQueuedAtMs = 0L
     private var decWidth = 576
     private var decHeight = 1280
 
-    // Packet reassembly state on WebRTC network callback thread.
     private var assemblingFrameId = -1
     private var assemblingBuffer: ByteArray? = null
     private var assemblingWritePos = 0
@@ -364,7 +372,7 @@ class DirectScreenReceiver(
     fun onPacket(buffer: ByteBuffer) {
         if (buffer.remaining() <= HEADER_BYTES) return
         val flags = buffer.get().toInt() and 0xFF
-        buffer.get() // reserved
+        buffer.get()
         val frameId = buffer.short.toInt() and 0xFFFF
         val totalLen = buffer.int
         if (totalLen <= 0 || totalLen > 4_000_000) return
@@ -427,7 +435,6 @@ class DirectScreenReceiver(
             return
         }
 
-        // Never allow client queue lag to accumulate: if full, clear and request fresh IDR.
         if (!frameQueue.offerLast(EncodedAccessUnit(bytes, isKey))) {
             frameQueue.clear()
             if (isKey) {
@@ -439,41 +446,46 @@ class DirectScreenReceiver(
     }
 
     private fun startDecoderLocked(surface: Surface, configBytes: ByteArray) {
-        val codec = try {
-            if (forceSoftwareZeroDelay) {
-                MediaCodec.createByCodecName("c2.android.avc.decoder")
-            } else {
-                MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            }
-        } catch (_: Throwable) {
-            MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        }
-
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, decWidth, decHeight).apply {
-            setByteBuffer("csd-0", ByteBuffer.wrap(configBytes))
-            setInteger(MediaFormat.KEY_PRIORITY, 0)
-            setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            }
-            setInteger("low-latency", 1)
-            setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
-            setInteger("vendor.sec-dec-low-latency.enable", 1)
-            setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
-            setInteger("vendor.mtk.vdec.avc.lowlatency", 1)
-        }
-
-        try {
-            codec.configure(format, surface, null, 0)
-            codec.start()
-        } catch (t: Throwable) {
-            Log.e(TAG, "CTRL decoder configure failed: ${t.message}")
+        var startedCodec: MediaCodec? = null
+        for (tier in 1..3) {
+            var candidate: MediaCodec? = null
             try {
-                codec.release()
-            } catch (_: Throwable) {}
-            return
+                candidate = if (forceSoftwareZeroDelay) {
+                    MediaCodec.createByCodecName("c2.android.avc.decoder")
+                } else {
+                    MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                }
+                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, decWidth, decHeight).apply {
+                    setByteBuffer("csd-0", ByteBuffer.wrap(configBytes))
+                    if (tier <= 2) {
+                        setInteger(MediaFormat.KEY_PRIORITY, 0)
+                        setInteger(MediaFormat.KEY_OPERATING_RATE, 120)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                        }
+                    }
+                    if (tier == 1) {
+                        setInteger("low-latency", 1)
+                        setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+                        setInteger("vendor.sec-dec-low-latency.enable", 1)
+                        setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
+                        setInteger("vendor.mtk.vdec.avc.lowlatency", 1)
+                    }
+                }
+                candidate.configure(format, surface, null, 0)
+                candidate.start()
+                Log.e(TAG, "CTRL decoder started tier=$tier name=${candidate.name}")
+                startedCodec = candidate
+                break
+            } catch (t: Throwable) {
+                Log.e(TAG, "CTRL decoder tier=$tier rejected: ${t.message}")
+                try {
+                    candidate?.release()
+                } catch (_: Throwable) {}
+            }
         }
 
+        val codec = startedCodec ?: return
         decoder = codec
         framesQueued.set(0L)
         framesRendered.set(0L)
@@ -588,7 +600,6 @@ class DirectScreenReceiver(
             when {
                 outIdx >= 0 -> {
                     try {
-                        // Immediate render on next display vsync without MediaCodec PTS sleep delay.
                         codec.releaseOutputBuffer(outIdx, true)
                         framesRendered.incrementAndGet()
                         windowRendered++
