@@ -1,10 +1,12 @@
 package id.mobiledesk.app.ui
 
+import android.app.Activity
 import android.view.MotionEvent
 import android.view.ViewConfiguration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -46,6 +48,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -57,10 +60,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
 import id.mobiledesk.app.data.AppUiState
 import id.mobiledesk.app.data.SessionPhase
 import id.mobiledesk.app.data.SessionRole
@@ -207,8 +212,10 @@ private fun ControllerSessionScreen(
     onHangup: () -> Unit,
 ) {
     val context = LocalContext.current
+    val view = LocalView.current
     val touchSlop = remember { ViewConfiguration.get(context).scaledTouchSlop }
-    var viewportSize by remember { mutableStateOf(IntSize.Zero) }
+    var videoBoxSize by remember { mutableStateOf(IntSize.Zero) }
+    var measuredVideoAspect by remember { mutableFloatStateOf(state.remoteVideoAspect) }
     var toolbarExpanded by rememberSaveable { mutableStateOf(true) }
     var activePanel by rememberSaveable { mutableStateOf(ToolPanel.NONE) }
     var textDraft by rememberSaveable { mutableStateOf("") }
@@ -217,11 +224,41 @@ private fun ControllerSessionScreen(
     var downY by remember { mutableStateOf(0f) }
     var downTime by remember { mutableStateOf(0L) }
 
+    // Controller chrome is always dark regardless of app theme, so keep system bar icons light.
+    DisposableEffect(view) {
+        val window = (view.context as? Activity)?.window
+        val controller = window?.let { WindowCompat.getInsetsController(it, view) }
+        val prevStatus = controller?.isAppearanceLightStatusBars
+        val prevNav = controller?.isAppearanceLightNavigationBars
+        controller?.isAppearanceLightStatusBars = false
+        controller?.isAppearanceLightNavigationBars = false
+        onDispose {
+            if (prevStatus != null) controller?.isAppearanceLightStatusBars = prevStatus
+            if (prevNav != null) controller?.isAppearanceLightNavigationBars = prevNav
+        }
+    }
+
+    val rendererEvents = remember {
+        object : RendererCommon.RendererEvents {
+            override fun onFirstFrameRendered() {}
+            override fun onFrameResolutionChanged(videoWidth: Int, videoHeight: Int, rotation: Int) {
+                if (videoWidth <= 0 || videoHeight <= 0) return
+                val isRotated = rotation == 90 || rotation == 270
+                val w = (if (isRotated) videoHeight else videoWidth).toFloat()
+                val h = (if (isRotated) videoWidth else videoHeight).toFloat()
+                val aspect = w / h
+                if (aspect in 0.2f..5f) {
+                    view.post { measuredVideoAspect = aspect }
+                }
+            }
+        }
+    }
+
     val renderer = remember {
         SurfaceViewRenderer(context).apply {
-            init(eglBaseContext, null)
+            init(eglBaseContext, rendererEvents)
             setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
-            setEnableHardwareScaler(true)
+            setEnableHardwareScaler(false)
             setMirror(false)
         }
     }
@@ -315,44 +352,65 @@ private fun ControllerSessionScreen(
             }
         }
 
-        // Full-bleed remote video canvas with exact letterbox-aware touch mapping.
-        Box(
+        // Full-bleed container holding an aspect-fitted video surface so remote pixels are never cropped.
+        BoxWithConstraints(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .onSizeChanged { viewportSize = it }
-                .pointerInteropFilter { event ->
-                    if (state.sessionPhase != SessionPhase.ACTIVE) return@pointerInteropFilter false
-                    when (event.actionMasked) {
-                        MotionEvent.ACTION_DOWN -> {
-                            downX = event.x
-                            downY = event.y
-                            downTime = event.eventTime
-                            true
-                        }
-                        MotionEvent.ACTION_UP -> {
-                            val start = mapToNormalizedVideo(downX, downY, viewportSize, state.remoteVideoAspect)
-                            val end = mapToNormalizedVideo(event.x, event.y, viewportSize, state.remoteVideoAspect)
-                            if (start != null && end != null) {
-                                val dist = hypot(event.x - downX, event.y - downY)
-                                val elapsed = (event.eventTime - downTime).coerceAtLeast(1L)
-                                when {
-                                    dist > touchSlop -> onSwipe(start.first, start.second, end.first, end.second, elapsed.coerceIn(100L, 1_500L))
-                                    elapsed >= 500L -> onLongPress(start.first, start.second, elapsed)
-                                    else -> onTap(start.first, start.second)
-                                }
-                            }
-                            true
-                        }
-                        else -> true
-                    }
-                },
+                .background(Color(0xFF0A0D10)),
             contentAlignment = Alignment.Center,
         ) {
-            AndroidView(
-                factory = { renderer },
-                modifier = Modifier.fillMaxSize(),
-            )
+            val effectiveAspect = if (measuredVideoAspect in 0.2f..5f) {
+                measuredVideoAspect
+            } else {
+                state.remoteVideoAspect
+            }
+            val containerW = maxWidth
+            val containerH = maxHeight
+            val containerAspect = if (containerH.value > 0f) containerW.value / containerH.value else 1f
+            val fitW = if (containerAspect > effectiveAspect) containerH * effectiveAspect else containerW
+            val fitH = if (containerAspect > effectiveAspect) containerH else containerW / effectiveAspect
+
+            Box(
+                modifier = Modifier
+                    .size(width = fitW, height = fitH)
+                    .onSizeChanged { videoBoxSize = it }
+                    .pointerInteropFilter { event ->
+                        if (state.sessionPhase != SessionPhase.ACTIVE) return@pointerInteropFilter false
+                        when (event.actionMasked) {
+                            MotionEvent.ACTION_DOWN -> {
+                                downX = event.x
+                                downY = event.y
+                                downTime = event.eventTime
+                                true
+                            }
+                            MotionEvent.ACTION_UP -> {
+                                val w = videoBoxSize.width.toFloat()
+                                val h = videoBoxSize.height.toFloat()
+                                if (w > 0f && h > 0f) {
+                                    val sx = (downX / w).coerceIn(0f, 1f)
+                                    val sy = (downY / h).coerceIn(0f, 1f)
+                                    val ex = (event.x / w).coerceIn(0f, 1f)
+                                    val ey = (event.y / h).coerceIn(0f, 1f)
+                                    val dist = hypot(event.x - downX, event.y - downY)
+                                    val elapsed = (event.eventTime - downTime).coerceAtLeast(1L)
+                                    when {
+                                        dist > touchSlop -> onSwipe(sx, sy, ex, ey, elapsed.coerceIn(100L, 1_500L))
+                                        elapsed >= 500L -> onLongPress(sx, sy, elapsed)
+                                        else -> onTap(sx, sy)
+                                    }
+                                }
+                                true
+                            }
+                            else -> true
+                        }
+                    },
+            ) {
+                AndroidView(
+                    factory = { renderer },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
             if (state.sessionPhase != SessionPhase.ACTIVE) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
@@ -562,32 +620,4 @@ private fun SmallDarkButton(label: String, onClick: () -> Unit) {
     ) {
         Text(text = label, color = Color(0xFFF1F5F9))
     }
-}
-
-private fun mapToNormalizedVideo(
-    x: Float,
-    y: Float,
-    viewport: IntSize,
-    videoAspect: Float,
-): Pair<Float, Float>? {
-    if (viewport.width <= 0 || viewport.height <= 0 || videoAspect <= 0f) return null
-    val viewW = viewport.width.toFloat()
-    val viewH = viewport.height.toFloat()
-    val viewAspect = viewW / viewH
-
-    val drawW: Float
-    val drawH: Float
-    if (viewAspect > videoAspect) {
-        drawH = viewH
-        drawW = viewH * videoAspect
-    } else {
-        drawW = viewW
-        drawH = viewW / videoAspect
-    }
-    val offsetX = (viewW - drawW) / 2f
-    val offsetY = (viewH - drawH) / 2f
-    val nx = (x - offsetX) / drawW
-    val ny = (y - offsetY) / drawH
-    if (nx < 0f || nx > 1f || ny < 0f || ny > 1f) return null
-    return nx to ny
 }
