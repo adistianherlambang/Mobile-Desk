@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.projection.MediaProjection
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import id.mobiledesk.app.data.QualityPreset
 import org.json.JSONObject
 import org.webrtc.DataChannel
@@ -72,8 +73,9 @@ class WebRtcEngine(
             PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
                 .createInitializationOptions(),
         )
+        // Disable H.264 High Profile so hardware encoders pick Constrained Baseline without B-frame lag.
         factory = PeerConnectionFactory.builder()
-            .setVideoEncoderFactory(DefaultVideoEncoderFactory(eglBase.eglBaseContext, true, true))
+            .setVideoEncoderFactory(DefaultVideoEncoderFactory(eglBase.eglBaseContext, true, false))
             .setVideoDecoderFactory(DefaultVideoDecoderFactory(eglBase.eglBaseContext))
             .createPeerConnectionFactory()
     }
@@ -205,7 +207,8 @@ class WebRtcEngine(
         track.setEnabled(true)
         videoTrack = track
         val sender = pc.addTrack(track, listOf("mobiledesk"))
-        applyBitrateCap(sender.parameters, quality.maxBitrateBps, quality.fps)?.let {
+        preferHardwareH264(pc)
+        applyVideoEncodingParams(sender.parameters, quality)?.let {
             sender.parameters = it
         }
 
@@ -225,7 +228,13 @@ class WebRtcEngine(
     fun handleRemoteOffer(sdp: String) {
         val pc = peerConnection ?: return
         val desc = SessionDescription(SessionDescription.Type.OFFER, sdp)
-        pc.setRemoteDescription(SimpleSdpObserver(onSetOk = { createAnswer() }), desc)
+        pc.setRemoteDescription(
+            SimpleSdpObserver(onSetOk = {
+                preferHardwareH264(pc)
+                createAnswer()
+            }),
+            desc,
+        )
     }
 
     fun handleRemoteAnswer(sdp: String) {
@@ -361,19 +370,61 @@ class WebRtcEngine(
         val pc = peerConnection ?: return
         pc.getStats { report ->
             var activePairLocalId = ""
+            var activeCodec = ""
+            var fps = ""
+            var frameSize = ""
             for (stat in report.statsMap.values) {
-                if (stat.type == "candidate-pair" && stat.members["state"] == "succeeded" &&
-                    stat.members["nominated"] == true
-                ) {
-                    activePairLocalId = stat.members["localCandidateId"] as? String ?: ""
-                    break
+                when (stat.type) {
+                    "candidate-pair" -> {
+                        if (stat.members["state"] == "succeeded" && stat.members["nominated"] == true) {
+                            activePairLocalId = stat.members["localCandidateId"] as? String ?: ""
+                        }
+                    }
+                    "outbound-rtp", "inbound-rtp" -> {
+                        if (stat.members["kind"] == "video") {
+                            fps = stat.members["framesPerSecond"]?.toString().orEmpty()
+                            val w = stat.members["frameWidth"]?.toString().orEmpty()
+                            val h = stat.members["frameHeight"]?.toString().orEmpty()
+                            if (w.isNotEmpty() && h.isNotEmpty()) frameSize = "${w}x${h}"
+                            val codecId = stat.members["codecId"] as? String
+                            if (codecId != null) {
+                                activeCodec = report.statsMap[codecId]?.members?.get("mimeType") as? String ?: ""
+                            }
+                        }
+                    }
                 }
+            }
+            if (activeCodec.isNotEmpty() || fps.isNotEmpty()) {
+                Log.d("MobileDeskStats", "codec=$activeCodec size=$frameSize fps=$fps")
             }
             if (activePairLocalId.isEmpty()) return@getStats
             val localStat = report.statsMap[activePairLocalId]
             val candidateType = localStat?.members?.get("candidateType") as? String ?: return@getStats
             val label = if (candidateType == "relay") "Relay TURN" else "P2P Langsung"
             mainHandler.post { onConnectionTypeChanged(label) }
+        }
+    }
+
+    // Put H.264 before VP8/VP9/AV1 so Android uses low-latency hardware video encoding instead of software libvpx/libaom.
+    private fun preferHardwareH264(pc: PeerConnection) {
+        val caps = factory.getRtpSenderCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO)
+        val codecs = caps?.codecs ?: return
+        val h264 = codecs.filter { it.mimeType().equals("video/H264", ignoreCase = true) }
+        val vp8 = codecs.filter { it.mimeType().equals("video/VP8", ignoreCase = true) }
+        val others = codecs.filter {
+            !it.mimeType().equals("video/H264", ignoreCase = true) &&
+                !it.mimeType().equals("video/VP8", ignoreCase = true)
+        }
+        val ordered = h264 + vp8 + others
+        if (ordered.isEmpty()) return
+        for (transceiver in pc.transceivers) {
+            if (transceiver.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO) {
+                try {
+                    transceiver.setCodecPreferences(ordered)
+                } catch (_: Throwable) {
+                    // Older stacks fall back to default SDP order.
+                }
+            }
         }
     }
 
@@ -393,11 +444,14 @@ class WebRtcEngine(
         }
     }
 
-    private fun applyBitrateCap(params: RtpParameters?, maxBps: Int, maxFps: Int): RtpParameters? {
+    private fun applyVideoEncodingParams(params: RtpParameters?, quality: QualityPreset): RtpParameters? {
         if (params == null || params.encodings.isEmpty()) return null
+        params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
         params.encodings.forEach { enc ->
-            enc.maxBitrateBps = maxBps
-            enc.maxFramerate = maxFps
+            enc.minBitrateBps = quality.minBitrateBps
+            enc.maxBitrateBps = quality.maxBitrateBps
+            enc.maxFramerate = quality.fps
+            enc.scaleResolutionDownBy = 1.0
         }
         return params
     }

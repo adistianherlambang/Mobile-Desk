@@ -64,6 +64,8 @@ class SystemAudioSender(
                 while (running.get()) {
                     val read = record.read(buf, 0, buf.size)
                     if (read <= 0) continue
+                    // Skip silent frames to avoid sending 50 empty packets/sec over Wi-Fi or cellular.
+                    if (isSilentPcm16(buf, read)) continue
                     val dc = dataChannelProvider() ?: continue
                     if (dc.state() != DataChannel.State.OPEN) continue
                     val copy = ByteBuffer.allocateDirect(read)
@@ -84,6 +86,16 @@ class SystemAudioSender(
         thread?.join(300L)
         thread = null
         stopInternal()
+    }
+
+    private fun isSilentPcm16(buf: ByteArray, length: Int): Boolean {
+        var i = 0
+        while (i + 1 < length) {
+            val sample = ((buf[i + 1].toInt() shl 8) or (buf[i].toInt() and 0xFF)).toShort()
+            if (sample > 12 || sample < -12) return false
+            i += 2
+        }
+        return true
     }
 
     private fun stopInternal() {

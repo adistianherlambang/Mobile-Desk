@@ -55,7 +55,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         val x = (normX.coerceIn(0f, 1f) * w).coerceIn(1f, (w - 1).toFloat())
         val y = (normY.coerceIn(0f, 1f) * h).coerceIn(1f, (h - 1).toFloat())
         val path = Path().apply { moveTo(x, y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 60L)
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 30L)
         dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
     }
 
@@ -79,7 +79,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
             moveTo(x1, y1)
             lineTo(x2, y2)
         }
-        val duration = durationMs.coerceIn(80L, 2_000L)
+        val duration = durationMs.coerceIn(80L, 260L)
         val stroke = GestureDescription.StrokeDescription(path, 0L, duration)
         dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
     }

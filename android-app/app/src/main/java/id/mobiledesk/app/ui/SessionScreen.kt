@@ -258,7 +258,7 @@ private fun ControllerSessionScreen(
         SurfaceViewRenderer(context).apply {
             init(eglBaseContext, rendererEvents)
             setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
-            setEnableHardwareScaler(false)
+            setEnableHardwareScaler(true)
             setMirror(false)
         }
     }
@@ -395,7 +395,7 @@ private fun ControllerSessionScreen(
                                     val dist = hypot(event.x - downX, event.y - downY)
                                     val elapsed = (event.eventTime - downTime).coerceAtLeast(1L)
                                     when {
-                                        dist > touchSlop -> onSwipe(sx, sy, ex, ey, elapsed.coerceIn(100L, 1_500L))
+                                        dist > touchSlop -> onSwipe(sx, sy, ex, ey, elapsed.coerceIn(90L, 260L))
                                         elapsed >= 500L -> onLongPress(sx, sy, elapsed)
                                         else -> onTap(sx, sy)
                                     }
