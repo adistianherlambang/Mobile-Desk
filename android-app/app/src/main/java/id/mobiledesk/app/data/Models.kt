@@ -6,11 +6,12 @@ enum class QualityPreset(
     val maxHeight: Int,
     val fps: Int,
     val minBitrateBps: Int,
+    val startBitrateBps: Int,
     val maxBitrateBps: Int,
 ) {
-    LOW("Hemat (480p)", 480, 960, 24, 300_000, 1_200_000),
-    BALANCED("Seimbang (720p)", 720, 1280, 30, 600_000, 2_800_000),
-    HIGH("Tinggi (1080p)", 720, 1600, 30, 1_200_000, 4_500_000),
+    LOW("Hemat (480p)", 480, 960, 30, 500_000, 1_000_000, 1_500_000),
+    BALANCED("Seimbang (720p)", 720, 1280, 30, 900_000, 2_200_000, 3_500_000),
+    HIGH("Tinggi (1080p)", 720, 1600, 45, 1_500_000, 3_200_000, 5_500_000),
 }
 
 enum class ThemeMode(val label: String) {

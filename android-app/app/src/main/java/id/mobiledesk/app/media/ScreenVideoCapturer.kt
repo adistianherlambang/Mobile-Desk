@@ -20,8 +20,31 @@ class ScreenVideoCapturer(
     private var surface: Surface? = null
     private var width = 576
     private var height = 1280
-    private var minFrameIntervalNs = 1_000_000_000L / 30L
+    private var minFrameIntervalNs = 27_000_000L
     private var lastFrameNs = 0L
+    private var hasFirstFrame = false
+    private var trailingScheduled = false
+    private var capturing = false
+
+    // Delivers a trailing frame if rate-limiting skipped the final animation frame.
+    private val trailingFrameRunnable = Runnable {
+        trailingScheduled = false
+        if (capturing && hasFirstFrame) {
+            surfaceTextureHelper?.forceFrame()
+        }
+    }
+
+    // Keeps WebRTC BWE warm and flushes decoder/jitter pipelines during static screens (~15 fps floor).
+    private val idleRepeatRunnable = object : Runnable {
+        override fun run() {
+            val helper = surfaceTextureHelper ?: return
+            if (!capturing) return
+            if (hasFirstFrame && System.nanoTime() - lastFrameNs >= IDLE_REPEAT_NS) {
+                helper.forceFrame()
+            }
+            helper.handler.postDelayed(this, IDLE_CHECK_MS)
+        }
+    }
 
     override fun initialize(
         surfaceTextureHelper: SurfaceTextureHelper,
@@ -35,10 +58,12 @@ class ScreenVideoCapturer(
     override fun startCapture(width: Int, height: Int, framerate: Int) {
         this.width = align16(width)
         this.height = align16(height)
-        val targetFps = framerate.coerceIn(10, 60)
-        // Use 82% interval so slight vsync jitter does not skip every second frame down to 20 fps.
+        val targetFps = framerate.coerceIn(15, 60)
         minFrameIntervalNs = ((1_000_000_000L / targetFps) * 82L) / 100L
         lastFrameNs = 0L
+        hasFirstFrame = false
+        trailingScheduled = false
+        capturing = true
 
         val helper = surfaceTextureHelper ?: return
         val observer = capturerObserver ?: return
@@ -56,16 +81,33 @@ class ScreenVideoCapturer(
             null,
         )
         observer.onCapturerStarted(true)
-        // Pace SurfaceTexture bursts so Qualcomm/Exynos MediaCodec queues do not overflow and stall.
         helper.startListening { frame ->
+            hasFirstFrame = true
             val now = System.nanoTime()
-            if (now - lastFrameNs < minFrameIntervalNs) return@startListening
+            val elapsed = now - lastFrameNs
+            if (elapsed < minFrameIntervalNs) {
+                if (!trailingScheduled) {
+                    trailingScheduled = true
+                    val delayMs = ((minFrameIntervalNs - elapsed) / 1_000_000L + 1L).coerceAtLeast(4L)
+                    helper.handler.postDelayed(trailingFrameRunnable, delayMs)
+                }
+                return@startListening
+            }
+            if (trailingScheduled) {
+                helper.handler.removeCallbacks(trailingFrameRunnable)
+                trailingScheduled = false
+            }
             lastFrameNs = now
             observer.onFrameCaptured(frame)
         }
+        helper.handler.postDelayed(idleRepeatRunnable, IDLE_CHECK_MS)
     }
 
     override fun stopCapture() {
+        capturing = false
+        surfaceTextureHelper?.handler?.removeCallbacks(trailingFrameRunnable)
+        surfaceTextureHelper?.handler?.removeCallbacks(idleRepeatRunnable)
+        trailingScheduled = false
         surfaceTextureHelper?.stopListening()
         virtualDisplay?.release()
         virtualDisplay = null
@@ -77,7 +119,7 @@ class ScreenVideoCapturer(
     override fun changeCaptureFormat(width: Int, height: Int, framerate: Int) {
         val w = align16(width)
         val h = align16(height)
-        minFrameIntervalNs = ((1_000_000_000L / framerate.coerceIn(10, 60)) * 82L) / 100L
+        minFrameIntervalNs = ((1_000_000_000L / framerate.coerceIn(15, 60)) * 82L) / 100L
         if (w == this.width && h == this.height) return
         this.width = w
         this.height = h
@@ -95,4 +137,9 @@ class ScreenVideoCapturer(
     }
 
     override fun isScreencast(): Boolean = true
+
+    companion object {
+        private const val IDLE_CHECK_MS = 66L
+        private const val IDLE_REPEAT_NS = 66_000_000L
+    }
 }

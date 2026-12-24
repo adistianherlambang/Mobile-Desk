@@ -22,7 +22,11 @@ import org.webrtc.RtpReceiver
 import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
+import org.webrtc.SoftwareVideoDecoderFactory
 import org.webrtc.SurfaceTextureHelper
+import org.webrtc.VideoCodecInfo
+import org.webrtc.VideoDecoder
+import org.webrtc.VideoDecoderFactory
 import org.webrtc.VideoSink
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
@@ -70,14 +74,40 @@ class WebRtcEngine(
     }
 
     init {
+        // Force 0 ms playout jitter buffer and disable automatic resolution scaling for real-time remote desktop.
+        val lowLatencyTrials =
+            "WebRTC-ForcePlayoutDelay/min_ms:0,max_ms:0/" +
+                "WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/" +
+                "WebRTC-ZeroPlayoutDelay/min_pacing:0ms,max_decode_queue_size:4/" +
+                "WebRTC-Video-DisableAutomaticResize/Enabled/"
         PeerConnectionFactory.initialize(
             PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
+                .setFieldTrials(lowLatencyTrials)
                 .createInitializationOptions(),
         )
-        // Disable H.264 High Profile so hardware encoders pick Constrained Baseline without B-frame lag.
+        // Prefer libvpx software decoding for VP8/VP9 to bypass Samsung/Qualcomm CCodec 10-17 frame output delay.
+        val swDecoderFactory = SoftwareVideoDecoderFactory()
+        val hwDecoderFactory = DefaultVideoDecoderFactory(eglBase.eglBaseContext)
+        val lowLatencyDecoderFactory = object : VideoDecoderFactory {
+            override fun createDecoder(codecType: VideoCodecInfo): VideoDecoder? {
+                if (codecType.name.equals("VP8", ignoreCase = true) ||
+                    codecType.name.equals("VP9", ignoreCase = true)
+                ) {
+                    swDecoderFactory.createDecoder(codecType)?.let { return it }
+                }
+                return hwDecoderFactory.createDecoder(codecType) ?: swDecoderFactory.createDecoder(codecType)
+            }
+
+            override fun getSupportedCodecs(): Array<VideoCodecInfo> {
+                val merged = LinkedHashMap<String, VideoCodecInfo>()
+                swDecoderFactory.supportedCodecs.forEach { merged.putIfAbsent(it.name.uppercase(), it) }
+                hwDecoderFactory.supportedCodecs.forEach { merged.putIfAbsent(it.name.uppercase(), it) }
+                return merged.values.toTypedArray()
+            }
+        }
         factory = PeerConnectionFactory.builder()
             .setVideoEncoderFactory(DefaultVideoEncoderFactory(eglBase.eglBaseContext, true, false))
-            .setVideoDecoderFactory(DefaultVideoDecoderFactory(eglBase.eglBaseContext))
+            .setVideoDecoderFactory(lowLatencyDecoderFactory)
             .createPeerConnectionFactory()
     }
 
@@ -220,6 +250,7 @@ class WebRtcEngine(
         videoTrack = track
         val sender = pc.addTrack(track, listOf("mobiledesk"))
         preferLowLatencyVp8(pc)
+        pc.setBitrate(quality.minBitrateBps, quality.startBitrateBps, quality.maxBitrateBps)
         applyVideoEncodingParams(sender.parameters, quality)?.let {
             sender.parameters = it
         }
@@ -407,6 +438,9 @@ class WebRtcEngine(
             var frameSize = ""
             var dropped = ""
             var qLimit = ""
+            var impl = ""
+            var codecMs = ""
+            var queueMs = ""
             for (stat in report.statsMap.values) {
                 when (stat.type) {
                     "candidate-pair" -> {
@@ -414,11 +448,37 @@ class WebRtcEngine(
                             activePairLocalId = stat.members["localCandidateId"] as? String ?: ""
                         }
                     }
-                    "outbound-rtp", "inbound-rtp" -> {
+                    "outbound-rtp" -> {
+                        if (stat.members["kind"] == "video") {
+                            fps = stat.members["framesPerSecond"]?.toString().orEmpty()
+                            qLimit = stat.members["qualityLimitationReason"]?.toString().orEmpty()
+                            impl = stat.members["encoderImplementation"]?.toString().orEmpty()
+                            val encTime = (stat.members["totalEncodeTime"] as? Number)?.toDouble() ?: 0.0
+                            val encFrames = (stat.members["framesEncoded"] as? Number)?.toLong() ?: 0L
+                            if (encFrames > 0L) codecMs = "%.1f".format((encTime * 1000.0) / encFrames)
+                            val sendDelay = (stat.members["totalPacketSendDelay"] as? Number)?.toDouble() ?: 0.0
+                            val pkts = (stat.members["packetsSent"] as? Number)?.toLong() ?: 0L
+                            if (pkts > 0L) queueMs = "%.1f".format((sendDelay * 1000.0) / pkts)
+                            val w = stat.members["frameWidth"]?.toString().orEmpty()
+                            val h = stat.members["frameHeight"]?.toString().orEmpty()
+                            if (w.isNotEmpty() && h.isNotEmpty()) frameSize = "${w}x${h}"
+                            val codecId = stat.members["codecId"] as? String
+                            if (codecId != null) {
+                                activeCodec = report.statsMap[codecId]?.members?.get("mimeType") as? String ?: ""
+                            }
+                        }
+                    }
+                    "inbound-rtp" -> {
                         if (stat.members["kind"] == "video") {
                             fps = stat.members["framesPerSecond"]?.toString().orEmpty()
                             dropped = stat.members["framesDropped"]?.toString().orEmpty()
-                            qLimit = stat.members["qualityLimitationReason"]?.toString().orEmpty()
+                            impl = stat.members["decoderImplementation"]?.toString().orEmpty()
+                            val decTime = (stat.members["totalDecodeTime"] as? Number)?.toDouble() ?: 0.0
+                            val decFrames = (stat.members["framesDecoded"] as? Number)?.toLong() ?: 0L
+                            if (decFrames > 0L) codecMs = "%.1f".format((decTime * 1000.0) / decFrames)
+                            val jbDelay = (stat.members["jitterBufferDelay"] as? Number)?.toDouble() ?: 0.0
+                            val jbCount = (stat.members["jitterBufferEmittedCount"] as? Number)?.toLong() ?: 0L
+                            if (jbCount > 0L) queueMs = "%.1f".format((jbDelay * 1000.0) / jbCount)
                             val w = stat.members["frameWidth"]?.toString().orEmpty()
                             val h = stat.members["frameHeight"]?.toString().orEmpty()
                             if (w.isNotEmpty() && h.isNotEmpty()) frameSize = "${w}x${h}"
@@ -432,7 +492,11 @@ class WebRtcEngine(
             }
             if (activeCodec.isNotEmpty() || fps.isNotEmpty() || frameSize.isNotEmpty()) {
                 val role = if (isHostRole) "HOST" else "CTRL"
-                Log.i("MobileDeskStats", "$role codec=$activeCodec size=$frameSize fps=$fps dropped=$dropped qLimit=$qLimit")
+                // Use Log.w so Vivo FuntouchOS does not strip diagnostic stats from logcat.
+                Log.w(
+                    "MobileDeskStats",
+                    "$role codec=$activeCodec impl=$impl size=$frameSize fps=$fps codecMs=$codecMs queueMs=$queueMs dropped=$dropped qLimit=$qLimit",
+                )
             }
             if (activePairLocalId.isEmpty()) return@getStats
             val localStat = report.statsMap[activePairLocalId]
