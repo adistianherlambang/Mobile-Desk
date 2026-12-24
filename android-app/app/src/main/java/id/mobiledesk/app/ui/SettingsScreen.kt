@@ -133,7 +133,7 @@ fun SettingsScreen(
                                     onClick = { quality = preset },
                                 )
                                 Text(
-                                    text = "${preset.label} (${preset.fps} fps)",
+                                    text = "${preset.label.removeSuffix(")")}, ${preset.fps} fps)",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurface,
                                     modifier = Modifier.padding(start = 8.dp),
@@ -234,8 +234,8 @@ fun SettingsScreen(
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(52.dp)
-                    .padding(bottom = 8.dp),
+                    .padding(bottom = 16.dp)
+                    .height(52.dp),
             ) {
                 Text("Simpan Pengaturan")
             }

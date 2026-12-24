@@ -3,6 +3,7 @@ package id.mobiledesk.app
 import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioManager
@@ -642,12 +643,15 @@ class RemoteSessionManager(private val context: Context) {
     }
 
     private fun isAccessibilityServiceEnabled(): Boolean {
-        val expected = "${context.packageName}/${RemoteControlAccessibilityService::class.java.name}"
+        if (RemoteControlAccessibilityService.instance != null) return true
+        val expected = ComponentName(context, RemoteControlAccessibilityService::class.java)
         val enabled = Settings.Secure.getString(
             context.contentResolver,
             Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
         ) ?: return false
-        return enabled.split(':').any { it.equals(expected, ignoreCase = true) }
+        return enabled.split(':').any { entry ->
+            ComponentName.unflattenFromString(entry) == expected
+        }
     }
 
     private fun setNotice(text: String) {

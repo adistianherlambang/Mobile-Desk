@@ -134,7 +134,14 @@ fun HomeScreen(
                         onClick = onDismissNotice,
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) {
-                        Text("Tutup")
+                        Text(
+                            text = "Tutup",
+                            color = if (isError) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            },
+                        )
                     }
                 }
             }
@@ -224,6 +231,8 @@ fun HomeScreen(
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.primary,
                     contentColor = MaterialTheme.colorScheme.onPrimary,
+                    disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                    disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
