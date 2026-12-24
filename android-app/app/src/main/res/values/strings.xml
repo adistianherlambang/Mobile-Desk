@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Mobile Desk</string>
+    <string name="accessibility_service_label">Kontrol Jarak Jauh Mobile Desk</string>
+    <string name="accessibility_service_description">Mengizinkan perangkat yang disetujui untuk melakukan sentuhan, geser, navigasi, input teks, dan kunci layar pada perangkat ini selama sesi berlangsung.</string>
+    <string name="notif_channel_session">Sesi Kontrol Jarak Jauh</string>
+    <string name="notif_title_sharing">Layar sedang dibagikan</string>
+    <string name="notif_action_stop">Putuskan</string>
+</resources>

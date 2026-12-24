@@ -1,0 +1,415 @@
+package id.mobiledesk.app.media
+
+import android.content.Context
+import android.media.projection.MediaProjection
+import android.os.Handler
+import android.os.Looper
+import id.mobiledesk.app.data.QualityPreset
+import org.json.JSONObject
+import org.webrtc.DataChannel
+import org.webrtc.DefaultVideoDecoderFactory
+import org.webrtc.DefaultVideoEncoderFactory
+import org.webrtc.EglBase
+import org.webrtc.IceCandidate
+import org.webrtc.MediaConstraints
+import org.webrtc.MediaStream
+import org.webrtc.MediaStreamTrack
+import org.webrtc.PeerConnection
+import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpParameters
+import org.webrtc.RtpReceiver
+import org.webrtc.RtpTransceiver
+import org.webrtc.SdpObserver
+import org.webrtc.SessionDescription
+import org.webrtc.SurfaceTextureHelper
+import org.webrtc.VideoSink
+import org.webrtc.VideoSource
+import org.webrtc.VideoTrack
+import java.nio.ByteBuffer
+
+class WebRtcEngine(
+    private val context: Context,
+    private val onLocalSdp: (type: String, sdp: String) -> Unit,
+    private val onLocalIce: (candidate: IceCandidate) -> Unit,
+    private val onControlMessage: (JSONObject) -> Unit,
+    private val onIceStateChanged: (PeerConnection.IceConnectionState) -> Unit,
+    private val onConnectionTypeChanged: (String) -> Unit,
+    private val onRttUpdated: (Long) -> Unit,
+) {
+    val eglBase: EglBase = EglBase.create()
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val factory: PeerConnectionFactory
+    private val audioReceiver = SystemAudioReceiver()
+
+    private var peerConnection: PeerConnection? = null
+    private var controlChannel: DataChannel? = null
+    private var audioChannel: DataChannel? = null
+    private var surfaceTextureHelper: SurfaceTextureHelper? = null
+    private var screenCapturer: ScreenVideoCapturer? = null
+    private var videoSource: VideoSource? = null
+    private var videoTrack: VideoTrack? = null
+    private var remoteVideoTrack: VideoTrack? = null
+    private var audioSender: SystemAudioSender? = null
+    private var remoteSink: VideoSink? = null
+    private var currentQuality = QualityPreset.BALANCED
+    private var statsActive = false
+
+    private val statsRunnable = object : Runnable {
+        override fun run() {
+            if (!statsActive) return
+            val dc = controlChannel
+            if (dc != null && dc.state() == DataChannel.State.OPEN) {
+                sendControl(JSONObject().put("type", "ping").put("ts", System.currentTimeMillis()))
+            }
+            pollCandidateType()
+            mainHandler.postDelayed(this, 2_500L)
+        }
+    }
+
+    init {
+        PeerConnectionFactory.initialize(
+            PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
+                .createInitializationOptions(),
+        )
+        factory = PeerConnectionFactory.builder()
+            .setVideoEncoderFactory(DefaultVideoEncoderFactory(eglBase.eglBaseContext, true, true))
+            .setVideoDecoderFactory(DefaultVideoDecoderFactory(eglBase.eglBaseContext))
+            .createPeerConnectionFactory()
+    }
+
+    fun attachRemoteSink(sink: VideoSink?) {
+        val prev = remoteSink
+        if (prev != null) remoteVideoTrack?.removeSink(prev)
+        remoteSink = sink
+        if (sink != null) remoteVideoTrack?.addSink(sink)
+    }
+
+    fun setRemoteAudioMuted(muted: Boolean) {
+        audioReceiver.muted = muted
+    }
+
+    fun createPeerConnection(iceServers: List<PeerConnection.IceServer>, isHost: Boolean) {
+        closeSession()
+        val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
+            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+        }
+
+        val pc = factory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
+            override fun onSignalingChange(state: PeerConnection.SignalingState?) {}
+
+            override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+                if (state == null) return
+                mainHandler.post {
+                    if (state == PeerConnection.IceConnectionState.CONNECTED ||
+                        state == PeerConnection.IceConnectionState.COMPLETED
+                    ) {
+                        statsActive = true
+                        mainHandler.removeCallbacks(statsRunnable)
+                        mainHandler.postDelayed(statsRunnable, 800L)
+                    } else if (state == PeerConnection.IceConnectionState.CLOSED ||
+                        state == PeerConnection.IceConnectionState.FAILED
+                    ) {
+                        statsActive = false
+                        mainHandler.removeCallbacks(statsRunnable)
+                    }
+                    onIceStateChanged(state)
+                }
+            }
+
+            override fun onIceConnectionReceivingChange(receiving: Boolean) {}
+            override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {}
+
+            override fun onIceCandidate(candidate: IceCandidate?) {
+                if (candidate == null) return
+                mainHandler.post { onLocalIce(candidate) }
+            }
+
+            override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
+            override fun onAddStream(stream: MediaStream?) {}
+            override fun onRemoveStream(stream: MediaStream?) {}
+
+            override fun onDataChannel(channel: DataChannel?) {
+                if (channel == null) return
+                when (channel.label()) {
+                    "control" -> bindControlChannel(channel)
+                    "audio" -> bindAudioChannel(channel)
+                }
+            }
+
+            override fun onRenegotiationNeeded() {}
+
+            override fun onTrack(transceiver: RtpTransceiver?) {
+                val track = transceiver?.receiver?.track()
+                if (track is VideoTrack) {
+                    mainHandler.post {
+                        remoteVideoTrack = track
+                        remoteSink?.let(track::addSink)
+                    }
+                }
+            }
+
+            override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
+                val track = receiver?.track()
+                if (track is VideoTrack && remoteVideoTrack == null) {
+                    mainHandler.post {
+                        remoteVideoTrack = track
+                        remoteSink?.let(track::addSink)
+                    }
+                }
+            }
+        }) ?: return
+
+        peerConnection = pc
+        if (isHost) {
+            bindControlChannel(
+                pc.createDataChannel("control", DataChannel.Init().apply { ordered = true }),
+            )
+            bindAudioChannel(
+                pc.createDataChannel(
+                    "audio",
+                    DataChannel.Init().apply {
+                        ordered = false
+                        maxRetransmits = 0
+                    },
+                ),
+            )
+        } else {
+            audioReceiver.start()
+        }
+    }
+
+    fun startHostMediaAndOffer(
+        mediaProjection: MediaProjection,
+        screenWidth: Int,
+        screenHeight: Int,
+        densityDpi: Int,
+        quality: QualityPreset,
+        captureAudio: Boolean,
+    ) {
+        currentQuality = quality
+        val pc = peerConnection ?: return
+        val (capW, capH) = computeCaptureSize(screenWidth, screenHeight, quality)
+
+        val helper = SurfaceTextureHelper.create("MobileDeskCapture", eglBase.eglBaseContext)
+        surfaceTextureHelper = helper
+        val capturer = ScreenVideoCapturer(mediaProjection, densityDpi)
+        screenCapturer = capturer
+        val source = factory.createVideoSource(true)
+        videoSource = source
+        capturer.initialize(helper, context.applicationContext, source.capturerObserver)
+        capturer.startCapture(capW, capH, quality.fps)
+
+        val track = factory.createVideoTrack("screen0", source)
+        track.setEnabled(true)
+        videoTrack = track
+        val sender = pc.addTrack(track, listOf("mobiledesk"))
+        applyBitrateCap(sender.parameters, quality.maxBitrateBps, quality.fps)?.let {
+            sender.parameters = it
+        }
+
+        if (captureAudio) {
+            audioSender = SystemAudioSender(mediaProjection) { audioChannel }.apply { start() }
+        }
+
+        createOffer()
+    }
+
+    fun updateCaptureSize(screenWidth: Int, screenHeight: Int) {
+        val capturer = screenCapturer ?: return
+        val (capW, capH) = computeCaptureSize(screenWidth, screenHeight, currentQuality)
+        capturer.changeCaptureFormat(capW, capH, currentQuality.fps)
+    }
+
+    fun handleRemoteOffer(sdp: String) {
+        val pc = peerConnection ?: return
+        val desc = SessionDescription(SessionDescription.Type.OFFER, sdp)
+        pc.setRemoteDescription(SimpleSdpObserver(onSetOk = { createAnswer() }), desc)
+    }
+
+    fun handleRemoteAnswer(sdp: String) {
+        val pc = peerConnection ?: return
+        val desc = SessionDescription(SessionDescription.Type.ANSWER, sdp)
+        pc.setRemoteDescription(SimpleSdpObserver(), desc)
+    }
+
+    fun addRemoteIce(candidate: String, sdpMid: String, sdpMLineIndex: Int) {
+        peerConnection?.addIceCandidate(IceCandidate(sdpMid, sdpMLineIndex, candidate))
+    }
+
+    fun sendControl(json: JSONObject): Boolean {
+        val dc = controlChannel ?: return false
+        if (dc.state() != DataChannel.State.OPEN) return false
+        val bytes = json.toString().toByteArray(Charsets.UTF_8)
+        val buffer = ByteBuffer.wrap(bytes)
+        return dc.send(DataChannel.Buffer(buffer, false))
+    }
+
+    fun closeSession() {
+        statsActive = false
+        mainHandler.removeCallbacks(statsRunnable)
+
+        audioSender?.stop()
+        audioSender = null
+        audioReceiver.stop()
+
+        try {
+            screenCapturer?.dispose()
+        } catch (_: Throwable) {
+            // Ignore teardown races.
+        }
+        screenCapturer = null
+
+        remoteSink?.let { sink -> remoteVideoTrack?.removeSink(sink) }
+        remoteVideoTrack = null
+
+        videoTrack?.dispose()
+        videoTrack = null
+        videoSource?.dispose()
+        videoSource = null
+        surfaceTextureHelper?.dispose()
+        surfaceTextureHelper = null
+
+        controlChannel?.close()
+        controlChannel?.dispose()
+        controlChannel = null
+        audioChannel?.close()
+        audioChannel?.dispose()
+        audioChannel = null
+
+        peerConnection?.close()
+        peerConnection?.dispose()
+        peerConnection = null
+    }
+
+    fun release() {
+        closeSession()
+        factory.dispose()
+        eglBase.release()
+    }
+
+    private fun createOffer() {
+        val pc = peerConnection ?: return
+        val constraints = MediaConstraints()
+        pc.createOffer(object : SimpleSdpObserver() {
+            override fun onCreateSuccess(desc: SessionDescription?) {
+                if (desc == null) return
+                pc.setLocalDescription(SimpleSdpObserver(onSetOk = {
+                    mainHandler.post { onLocalSdp("offer", desc.description) }
+                }), desc)
+            }
+        }, constraints)
+    }
+
+    private fun createAnswer() {
+        val pc = peerConnection ?: return
+        pc.createAnswer(object : SimpleSdpObserver() {
+            override fun onCreateSuccess(desc: SessionDescription?) {
+                if (desc == null) return
+                pc.setLocalDescription(SimpleSdpObserver(onSetOk = {
+                    mainHandler.post { onLocalSdp("answer", desc.description) }
+                }), desc)
+            }
+        }, MediaConstraints())
+    }
+
+    private fun bindControlChannel(channel: DataChannel) {
+        controlChannel = channel
+        channel.registerObserver(object : DataChannel.Observer {
+            override fun onBufferedAmountChange(previousAmount: Long) {}
+            override fun onStateChange() {}
+            override fun onMessage(buffer: DataChannel.Buffer?) {
+                if (buffer == null || buffer.binary) return
+                val data = ByteArray(buffer.data.remaining())
+                buffer.data.get(data)
+                val json = try {
+                    JSONObject(String(data, Charsets.UTF_8))
+                } catch (_: Exception) {
+                    return
+                }
+                if (json.optString("type") == "ping") {
+                    sendControl(JSONObject().put("type", "pong").put("ts", json.optLong("ts")))
+                    return
+                }
+                if (json.optString("type") == "pong") {
+                    val sentTs = json.optLong("ts", 0L)
+                    if (sentTs > 0L) {
+                        val rtt = (System.currentTimeMillis() - sentTs).coerceAtLeast(0L)
+                        mainHandler.post { onRttUpdated(rtt) }
+                    }
+                    return
+                }
+                mainHandler.post { onControlMessage(json) }
+            }
+        })
+    }
+
+    private fun bindAudioChannel(channel: DataChannel) {
+        audioChannel = channel
+        channel.registerObserver(object : DataChannel.Observer {
+            override fun onBufferedAmountChange(previousAmount: Long) {}
+            override fun onStateChange() {}
+            override fun onMessage(buffer: DataChannel.Buffer?) {
+                if (buffer == null || !buffer.binary) return
+                audioReceiver.write(buffer.data)
+            }
+        })
+    }
+
+    private fun pollCandidateType() {
+        val pc = peerConnection ?: return
+        pc.getStats { report ->
+            var activePairLocalId = ""
+            for (stat in report.statsMap.values) {
+                if (stat.type == "candidate-pair" && stat.members["state"] == "succeeded" &&
+                    stat.members["nominated"] == true
+                ) {
+                    activePairLocalId = stat.members["localCandidateId"] as? String ?: ""
+                    break
+                }
+            }
+            if (activePairLocalId.isEmpty()) return@getStats
+            val localStat = report.statsMap[activePairLocalId]
+            val candidateType = localStat?.members?.get("candidateType") as? String ?: return@getStats
+            val label = if (candidateType == "relay") "Relay TURN" else "P2P Langsung"
+            mainHandler.post { onConnectionTypeChanged(label) }
+        }
+    }
+
+    private fun computeCaptureSize(screenW: Int, screenH: Int, preset: QualityPreset): Pair<Int, Int> {
+        val isPortrait = screenH >= screenW
+        val longSide = maxOf(screenW, screenH).toFloat()
+        val shortSide = minOf(screenW, screenH).toFloat()
+        val targetLong = maxOf(preset.maxWidth, preset.maxHeight).toFloat()
+        val targetShort = minOf(preset.maxWidth, preset.maxHeight).toFloat()
+        val scale = minOf(1f, targetLong / longSide, targetShort / shortSide)
+        val outLong = ((longSide * scale).toInt() / 2) * 2
+        val outShort = ((shortSide * scale).toInt() / 2) * 2
+        return if (isPortrait) {
+            outShort.coerceAtLeast(240) to outLong.coerceAtLeast(320)
+        } else {
+            outLong.coerceAtLeast(320) to outShort.coerceAtLeast(240)
+        }
+    }
+
+    private fun applyBitrateCap(params: RtpParameters?, maxBps: Int, maxFps: Int): RtpParameters? {
+        if (params == null || params.encodings.isEmpty()) return null
+        params.encodings.forEach { enc ->
+            enc.maxBitrateBps = maxBps
+            enc.maxFramerate = maxFps
+        }
+        return params
+    }
+
+    private open class SimpleSdpObserver(
+        private val onSetOk: (() -> Unit)? = null,
+    ) : SdpObserver {
+        override fun onCreateSuccess(desc: SessionDescription?) {}
+        override fun onSetSuccess() {
+            onSetOk?.invoke()
+        }
+        override fun onCreateFailure(error: String?) {}
+        override fun onSetFailure(error: String?) {}
+    }
+}
