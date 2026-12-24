@@ -200,6 +200,7 @@ class WebRtcEngine(
         screenCapturer = capturer
         val source = factory.createVideoSource(true)
         videoSource = source
+        source.adaptOutputFormat(capW, capH, quality.fps)
         capturer.initialize(helper, context.applicationContext, source.capturerObserver)
         capturer.startCapture(capW, capH, quality.fps)
 
@@ -222,6 +223,7 @@ class WebRtcEngine(
     fun updateCaptureSize(screenWidth: Int, screenHeight: Int) {
         val capturer = screenCapturer ?: return
         val (capW, capH) = computeCaptureSize(screenWidth, screenHeight, currentQuality)
+        videoSource?.adaptOutputFormat(capW, capH, currentQuality.fps)
         capturer.changeCaptureFormat(capW, capH, currentQuality.fps)
     }
 
@@ -373,6 +375,8 @@ class WebRtcEngine(
             var activeCodec = ""
             var fps = ""
             var frameSize = ""
+            var dropped = ""
+            var qLimit = ""
             for (stat in report.statsMap.values) {
                 when (stat.type) {
                     "candidate-pair" -> {
@@ -383,6 +387,8 @@ class WebRtcEngine(
                     "outbound-rtp", "inbound-rtp" -> {
                         if (stat.members["kind"] == "video") {
                             fps = stat.members["framesPerSecond"]?.toString().orEmpty()
+                            dropped = stat.members["framesDropped"]?.toString().orEmpty()
+                            qLimit = stat.members["qualityLimitationReason"]?.toString().orEmpty()
                             val w = stat.members["frameWidth"]?.toString().orEmpty()
                             val h = stat.members["frameHeight"]?.toString().orEmpty()
                             if (w.isNotEmpty() && h.isNotEmpty()) frameSize = "${w}x${h}"
@@ -394,8 +400,8 @@ class WebRtcEngine(
                     }
                 }
             }
-            if (activeCodec.isNotEmpty() || fps.isNotEmpty()) {
-                Log.d("MobileDeskStats", "codec=$activeCodec size=$frameSize fps=$fps")
+            if (activeCodec.isNotEmpty() || fps.isNotEmpty() || frameSize.isNotEmpty()) {
+                Log.i("MobileDeskStats", "codec=$activeCodec size=$frameSize fps=$fps dropped=$dropped qLimit=$qLimit")
             }
             if (activePairLocalId.isEmpty()) return@getStats
             val localStat = report.statsMap[activePairLocalId]
@@ -435,8 +441,9 @@ class WebRtcEngine(
         val targetLong = maxOf(preset.maxWidth, preset.maxHeight).toFloat()
         val targetShort = minOf(preset.maxWidth, preset.maxHeight).toFloat()
         val scale = minOf(1f, targetLong / longSide, targetShort / shortSide)
-        val outLong = ((longSide * scale).toInt() / 2) * 2
-        val outShort = ((shortSide * scale).toInt() / 2) * 2
+        // Align to 16-pixel macroblocks so Qualcomm/Exynos hardware H.264 encoders stay fast.
+        val outLong = (((longSide * scale).toInt() + 8) / 16) * 16
+        val outShort = (((shortSide * scale).toInt() + 8) / 16) * 16
         return if (isPortrait) {
             outShort.coerceAtLeast(240) to outLong.coerceAtLeast(320)
         } else {

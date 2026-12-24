@@ -18,8 +18,10 @@ class ScreenVideoCapturer(
     private var capturerObserver: CapturerObserver? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var surface: Surface? = null
-    private var width = 720
+    private var width = 576
     private var height = 1280
+    private var minFrameIntervalNs = 1_000_000_000L / 30L
+    private var lastFrameNs = 0L
 
     override fun initialize(
         surfaceTextureHelper: SurfaceTextureHelper,
@@ -31,8 +33,12 @@ class ScreenVideoCapturer(
     }
 
     override fun startCapture(width: Int, height: Int, framerate: Int) {
-        this.width = width.coerceAtLeast(2)
-        this.height = height.coerceAtLeast(2)
+        this.width = align16(width)
+        this.height = align16(height)
+        val targetFps = framerate.coerceIn(10, 60)
+        minFrameIntervalNs = 1_000_000_000L / targetFps
+        lastFrameNs = 0L
+
         val helper = surfaceTextureHelper ?: return
         val observer = capturerObserver ?: return
 
@@ -49,7 +55,13 @@ class ScreenVideoCapturer(
             null,
         )
         observer.onCapturerStarted(true)
-        helper.startListening { frame -> observer.onFrameCaptured(frame) }
+        // Pace SurfaceTexture bursts so Qualcomm/Exynos MediaCodec queues do not overflow and stall.
+        helper.startListening { frame ->
+            val now = System.nanoTime()
+            if (now - lastFrameNs < minFrameIntervalNs) return@startListening
+            lastFrameNs = now
+            observer.onFrameCaptured(frame)
+        }
     }
 
     override fun stopCapture() {
@@ -62,14 +74,19 @@ class ScreenVideoCapturer(
     }
 
     override fun changeCaptureFormat(width: Int, height: Int, framerate: Int) {
-        val w = width.coerceAtLeast(2)
-        val h = height.coerceAtLeast(2)
+        val w = align16(width)
+        val h = align16(height)
+        minFrameIntervalNs = 1_000_000_000L / framerate.coerceIn(10, 60)
         if (w == this.width && h == this.height) return
         this.width = w
         this.height = h
         val helper = surfaceTextureHelper ?: return
         helper.setTextureSize(w, h)
         virtualDisplay?.resize(w, h, densityDpi)
+    }
+
+    private fun align16(value: Int): Int {
+        return ((value.coerceAtLeast(16) + 8) / 16) * 16
     }
 
     override fun dispose() {

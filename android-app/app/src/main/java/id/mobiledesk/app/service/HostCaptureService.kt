@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import id.mobiledesk.app.MainActivity
 import id.mobiledesk.app.MobileDeskApp
@@ -22,6 +23,7 @@ import id.mobiledesk.app.R
 
 class HostCaptureService : Service() {
     private var mediaProjection: MediaProjection? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -80,14 +82,26 @@ class HostCaptureService : Service() {
         }, Handler(Looper.getMainLooper()))
 
         mediaProjection = projection
+        acquireWakeLock()
         (application as MobileDeskApp).sessionManager.onMediaProjectionReady(projection)
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        wakeLock?.let { if (it.isHeld) it.release() }
+        wakeLock = null
         mediaProjection?.stop()
         mediaProjection = null
         super.onDestroy()
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MobileDesk:HostCapture").apply {
+            setReferenceCounted(false)
+            acquire(60 * 60 * 1000L)
+        }
     }
 
     private fun ensureNotificationChannel() {
