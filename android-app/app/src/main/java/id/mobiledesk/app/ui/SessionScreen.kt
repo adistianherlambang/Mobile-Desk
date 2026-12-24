@@ -2,6 +2,9 @@ package id.mobiledesk.app.ui
 
 import android.app.Activity
 import android.view.MotionEvent
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.ViewConfiguration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -48,7 +51,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -69,17 +71,12 @@ import androidx.core.view.WindowCompat
 import id.mobiledesk.app.data.AppUiState
 import id.mobiledesk.app.data.SessionPhase
 import id.mobiledesk.app.data.SessionRole
-import org.webrtc.EglBase
-import org.webrtc.RendererCommon
-import org.webrtc.SurfaceViewRenderer
-import org.webrtc.VideoSink
 import kotlin.math.hypot
 
 @Composable
 fun SessionScreen(
     state: AppUiState,
-    eglBaseContext: EglBase.Context,
-    attachRemoteSink: (VideoSink?) -> Unit,
+    attachRemoteSurface: (Surface?) -> Unit,
     onTap: (Float, Float) -> Unit,
     onLongPress: (Float, Float, Long) -> Unit,
     onSwipe: (Float, Float, Float, Float, Long) -> Unit,
@@ -97,8 +94,7 @@ fun SessionScreen(
     } else {
         ControllerSessionScreen(
             state = state,
-            eglBaseContext = eglBaseContext,
-            attachRemoteSink = attachRemoteSink,
+            attachRemoteSurface = attachRemoteSurface,
             onTap = onTap,
             onLongPress = onLongPress,
             onSwipe = onSwipe,
@@ -197,8 +193,7 @@ private enum class ToolPanel { NONE, KEYBOARD, CLIPBOARD, VOLUME }
 @Composable
 private fun ControllerSessionScreen(
     state: AppUiState,
-    eglBaseContext: EglBase.Context,
-    attachRemoteSink: (VideoSink?) -> Unit,
+    attachRemoteSurface: (Surface?) -> Unit,
     onTap: (Float, Float) -> Unit,
     onLongPress: (Float, Float, Long) -> Unit,
     onSwipe: (Float, Float, Float, Float, Long) -> Unit,
@@ -215,7 +210,6 @@ private fun ControllerSessionScreen(
     val view = LocalView.current
     val touchSlop = remember { ViewConfiguration.get(context).scaledTouchSlop }
     var videoBoxSize by remember { mutableStateOf(IntSize.Zero) }
-    var measuredVideoAspect by remember { mutableFloatStateOf(state.remoteVideoAspect) }
     var toolbarExpanded by rememberSaveable { mutableStateOf(true) }
     var activePanel by rememberSaveable { mutableStateOf(ToolPanel.NONE) }
     var textDraft by rememberSaveable { mutableStateOf("") }
@@ -238,36 +232,30 @@ private fun ControllerSessionScreen(
         }
     }
 
-    val rendererEvents = remember {
-        object : RendererCommon.RendererEvents {
-            override fun onFirstFrameRendered() {}
-            override fun onFrameResolutionChanged(videoWidth: Int, videoHeight: Int, rotation: Int) {
-                if (videoWidth <= 0 || videoHeight <= 0) return
-                val isRotated = rotation == 90 || rotation == 270
-                val w = (if (isRotated) videoHeight else videoWidth).toFloat()
-                val h = (if (isRotated) videoWidth else videoHeight).toFloat()
-                val aspect = w / h
-                if (aspect in 0.2f..5f) {
-                    view.post { measuredVideoAspect = aspect }
+    val surfaceView = remember {
+        SurfaceView(context).apply {
+            holder.addCallback(object : SurfaceHolder.Callback {
+                override fun surfaceCreated(holder: SurfaceHolder) {
+                    attachRemoteSurface(holder.surface)
                 }
-            }
+
+                override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                    attachRemoteSurface(holder.surface)
+                }
+
+                override fun surfaceDestroyed(holder: SurfaceHolder) {
+                    attachRemoteSurface(null)
+                }
+            })
         }
     }
 
-    val renderer = remember {
-        SurfaceViewRenderer(context).apply {
-            init(eglBaseContext, rendererEvents)
-            setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
-            setEnableHardwareScaler(true)
-            setMirror(false)
+    DisposableEffect(surfaceView) {
+        if (surfaceView.holder.surface?.isValid == true) {
+            attachRemoteSurface(surfaceView.holder.surface)
         }
-    }
-
-    DisposableEffect(renderer) {
-        attachRemoteSink(renderer)
         onDispose {
-            attachRemoteSink(null)
-            renderer.release()
+            attachRemoteSurface(null)
         }
     }
 
@@ -360,11 +348,7 @@ private fun ControllerSessionScreen(
                 .background(Color(0xFF0A0D10)),
             contentAlignment = Alignment.Center,
         ) {
-            val effectiveAspect = if (measuredVideoAspect in 0.2f..5f) {
-                measuredVideoAspect
-            } else {
-                state.remoteVideoAspect
-            }
+            val effectiveAspect = state.remoteVideoAspect.coerceIn(0.2f, 5f)
             val containerW = maxWidth
             val containerH = maxHeight
             val containerAspect = if (containerH.value > 0f) containerW.value / containerH.value else 1f
@@ -395,7 +379,7 @@ private fun ControllerSessionScreen(
                                     val dist = hypot(event.x - downX, event.y - downY)
                                     val elapsed = (event.eventTime - downTime).coerceAtLeast(1L)
                                     when {
-                                        dist > touchSlop -> onSwipe(sx, sy, ex, ey, elapsed.coerceIn(90L, 260L))
+                                        dist > touchSlop -> onSwipe(sx, sy, ex, ey, elapsed.coerceIn(55L, 160L))
                                         elapsed >= 500L -> onLongPress(sx, sy, elapsed)
                                         else -> onTap(sx, sy)
                                     }
@@ -407,7 +391,7 @@ private fun ControllerSessionScreen(
                     },
             ) {
                 AndroidView(
-                    factory = { renderer },
+                    factory = { surfaceView },
                     modifier = Modifier.fillMaxSize(),
                 )
             }

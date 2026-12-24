@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.util.DisplayMetrics
+import android.view.Surface
 import android.view.WindowManager
 import androidx.core.content.ContextCompat
 import id.mobiledesk.app.data.AppPrefs
@@ -34,7 +35,6 @@ import kotlinx.coroutines.flow.update
 import org.json.JSONObject
 import org.webrtc.IceCandidate
 import org.webrtc.PeerConnection
-import org.webrtc.VideoSink
 import java.util.concurrent.Executors
 
 class RemoteSessionManager(private val context: Context) {
@@ -106,14 +106,17 @@ class RemoteSessionManager(private val context: Context) {
         onRttUpdated = { rtt ->
             _uiState.update { it.copy(rttMs = rtt) }
         },
+        onRemoteResolutionChanged = { w, h ->
+            if (w > 0 && h > 0) {
+                _uiState.update { it.copy(remoteVideoAspect = w.toFloat() / h.toFloat()) }
+            }
+        },
     )
 
     private val pendingIce = mutableListOf<Triple<String, String, Int>>()
     private var peerConnectionReady = false
     private var cachedOfferSdp: String? = null
     private var captureActive = false
-
-    val eglBaseContext get() = webRtc.eglBase.eglBaseContext
 
     var onRequestMediaProjection: (() -> Unit)? = null
 
@@ -136,8 +139,8 @@ class RemoteSessionManager(private val context: Context) {
         _uiState.update { it.copy(accessibilityEnabled = isAccessibilityServiceEnabled()) }
     }
 
-    fun attachRemoteSink(sink: VideoSink?) {
-        webRtc.attachRemoteSink(sink)
+    fun attachRemoteSurface(surface: Surface?) {
+        webRtc.attachRemoteSurface(surface)
     }
 
     fun callDevice(rawTargetId: String) {
@@ -540,6 +543,11 @@ class RemoteSessionManager(private val context: Context) {
                 "screen_info" -> {
                     val w = msg.optInt("width", 1080).coerceAtLeast(1)
                     val h = msg.optInt("height", 2400).coerceAtLeast(1)
+                    val sw = msg.optInt("streamWidth", 0)
+                    val sh = msg.optInt("streamHeight", 0)
+                    if (sw > 0 && sh > 0) {
+                        webRtc.updateRemoteStreamSize(sw, sh)
+                    }
                     _uiState.update { it.copy(remoteVideoAspect = w.toFloat() / h.toFloat()) }
                 }
                 "clipboard_data" -> {
@@ -610,12 +618,15 @@ class RemoteSessionManager(private val context: Context) {
 
     private fun sendScreenInfo() {
         val (w, h, _) = currentDisplayMetrics()
-        webRtc.sendControl(
-            JSONObject()
-                .put("type", "screen_info")
-                .put("width", w)
-                .put("height", h),
-        )
+        val enc = webRtc.currentEncodedSize()
+        val payload = JSONObject()
+            .put("type", "screen_info")
+            .put("width", w)
+            .put("height", h)
+        if (enc != null) {
+            payload.put("streamWidth", enc.first).put("streamHeight", enc.second)
+        }
+        webRtc.sendControl(payload)
     }
 
     private fun flushPendingIce() {

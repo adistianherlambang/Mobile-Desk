@@ -73,8 +73,7 @@ class MainActivity : ComponentActivity() {
                     state.sessionPhase != SessionPhase.IDLE -> {
                         SessionScreen(
                             state = state,
-                            eglBaseContext = sessionManager.eglBaseContext,
-                            attachRemoteSink = sessionManager::attachRemoteSink,
+                            attachRemoteSurface = sessionManager::attachRemoteSurface,
                             onTap = sessionManager::sendTap,
                             onLongPress = sessionManager::sendLongPress,
                             onSwipe = sessionManager::sendSwipe,
