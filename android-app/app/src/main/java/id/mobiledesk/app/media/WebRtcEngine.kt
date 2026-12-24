@@ -409,11 +409,11 @@ class WebRtcEngine(
     private fun preferHardwareH264(pc: PeerConnection) {
         val caps = factory.getRtpSenderCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO)
         val codecs = caps?.codecs ?: return
-        val h264 = codecs.filter { it.mimeType().equals("video/H264", ignoreCase = true) }
-        val vp8 = codecs.filter { it.mimeType().equals("video/VP8", ignoreCase = true) }
+        val h264 = codecs.filter { it.mimeType.equals("video/H264", ignoreCase = true) }
+        val vp8 = codecs.filter { it.mimeType.equals("video/VP8", ignoreCase = true) }
         val others = codecs.filter {
-            !it.mimeType().equals("video/H264", ignoreCase = true) &&
-                !it.mimeType().equals("video/VP8", ignoreCase = true)
+            !it.mimeType.equals("video/H264", ignoreCase = true) &&
+                !it.mimeType.equals("video/VP8", ignoreCase = true)
         }
         val ordered = h264 + vp8 + others
         if (ordered.isEmpty()) return
