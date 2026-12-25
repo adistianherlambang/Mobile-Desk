@@ -195,5 +195,9 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         var instance: RemoteControlAccessibilityService? = null
 
         var onConnectionChanged: ((Boolean) -> Unit)? = null
+
+        fun disableNow() {
+            instance?.disableSelf()
+        }
     }
 }

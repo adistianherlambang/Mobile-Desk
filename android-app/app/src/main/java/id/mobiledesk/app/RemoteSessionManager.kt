@@ -181,6 +181,8 @@ class RemoteSessionManager(private val context: Context) {
         pendingIce.clear()
         peerConnectionReady = false
         cachedOfferSdp = null
+        // Auto-enable Accessibility when WRITE_SECURE_SETTINGS has been granted once via ADB.
+        setAccessibilityEnabledViaSecureSettings(true)
         _uiState.update {
             it.copy(
                 incomingCall = null,
@@ -643,7 +645,11 @@ class RemoteSessionManager(private val context: Context) {
         cachedOfferSdp = null
         pendingIce.clear()
         webRtc.closeSession()
-        if (wasHost) HostCaptureService.stop(context)
+        if (wasHost) {
+            HostCaptureService.stop(context)
+            RemoteControlAccessibilityService.disableNow()
+            setAccessibilityEnabledViaSecureSettings(false)
+        }
         _uiState.update {
             it.copy(
                 sessionRole = SessionRole.NONE,
@@ -654,6 +660,7 @@ class RemoteSessionManager(private val context: Context) {
                 connectionType = null,
                 rttMs = null,
                 remoteAudioMuted = false,
+                accessibilityEnabled = if (wasHost) false else isAccessibilityServiceEnabled(),
             )
         }
     }
@@ -669,6 +676,48 @@ class RemoteSessionManager(private val context: Context) {
             @Suppress("DEPRECATION")
             wm.defaultDisplay.getRealMetrics(m)
             Triple(m.widthPixels, m.heightPixels, dpi)
+        }
+    }
+
+    private fun setAccessibilityEnabledViaSecureSettings(enable: Boolean): Boolean {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_SECURE_SETTINGS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+        val expected = ComponentName(context, RemoteControlAccessibilityService::class.java)
+        val current = Settings.Secure.getString(
+            context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+        ).orEmpty()
+        val entries = current.split(':')
+            .filter { it.isNotBlank() }
+            .filterNot { ComponentName.unflattenFromString(it) == expected }
+            .toMutableList()
+
+        if (enable) {
+            entries.add(expected.flattenToString())
+        }
+
+        return try {
+            if (entries.isEmpty()) {
+                Settings.Secure.putString(
+                    context.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                    "",
+                )
+                Settings.Secure.putInt(context.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0)
+            } else {
+                Settings.Secure.putString(
+                    context.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                    entries.joinToString(":"),
+                )
+                Settings.Secure.putInt(context.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 1)
+            }
+            true
+        } catch (_: Throwable) {
+            false
         }
     }
 
